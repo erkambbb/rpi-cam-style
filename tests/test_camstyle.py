@@ -136,3 +136,68 @@ def test_uniform_haze_lowers_contrast():
     base = CamStyle(CamStyleParams(source_hfov_deg=60, photon_scale=0, read_noise=0, haze=0)).stylize(f)
     hazy = CamStyle(CamStyleParams(source_hfov_deg=60, photon_scale=0, read_noise=0, haze=0, haze_uniform=0.2)).stylize(f)
     assert hazy.std() < base.std()
+
+
+def test_motion_kernel_is_a_normalized_streak():
+    from camstyle.core import motion_kernel
+    assert motion_kernel(0.5, 30) is None
+    k = motion_kernel(7.0, 0.0)
+    assert abs(k.sum() - 1) < 1e-5
+    rows = np.nonzero(k.sum(axis=1) > 1e-6)[0]
+    cols = np.nonzero(k.sum(axis=0) > 1e-6)[0]
+    assert len(rows) == 1 and 7 <= len(cols) <= 9          # horizontal streak, 7 px long
+    kv = motion_kernel(5.0, 90.0)
+    assert len(np.nonzero(kv.sum(axis=0) > 1e-6)[0]) == 1  # vertical streak
+
+
+def _sharp(h=360, w=640):
+    img = np.full((h, w, 3), 128, np.uint8)
+    img[:, ::8] = 255                                       # vertical lines: horizontal blur smears them
+    return img
+
+
+def test_defaults_have_no_motion_blur():
+    p = lambda: CamStyleParams(source_hfov_deg=60, out_width=640, out_height=360, seed=3)
+    a = CamStyle(p()).stylize(_frame(720, 1280))
+    b, boxes = CamStyle(p()).stylize_with_boxes(_frame(720, 1280), [(10, 10, 20, 20)])
+    assert np.array_equal(a, b) and boxes == [(10.0, 10.0, 20.0, 20.0)]
+
+
+def test_camera_motion_blur_smears_frame_and_grows_boxes():
+    f = cv2.resize(_sharp(), (1280, 720), interpolation=cv2.INTER_NEAREST)
+    kw = dict(source_hfov_deg=60, out_width=640, out_height=360, photon_scale=0, read_noise=0,
+              blur_sigma=0, chroma_aberration=0, vignette=0, haze=0, k1=0, seed=1)
+    sharp = CamStyle(CamStyleParams(**kw)).stylize(f)
+    out, boxes = CamStyle(CamStyleParams(motion_blur=6.0, motion_prob=1.0, **kw)).stylize_with_boxes(
+        f, [(100, 100, 110, 110)])
+    assert out.std() < sharp.std()
+    x1, y1, x2, y2 = boxes[0]
+    assert (x2 - x1) + (y2 - y1) > 20.0 + 0.4               # streak of >= 1 px adds to the box
+    assert x1 <= 100 and y1 <= 100 and x2 >= 110 and y2 >= 110
+
+
+def test_target_blur_only_near_the_box():
+    f = cv2.resize(_sharp(), (1280, 720), interpolation=cv2.INTER_NEAREST)
+    kw = dict(source_hfov_deg=60, out_width=640, out_height=360, photon_scale=0, read_noise=0,
+              blur_sigma=0, chroma_aberration=0, vignette=0, haze=0, k1=0, seed=2)
+    sharp = CamStyle(CamStyleParams(**kw)).stylize(f)
+    out, boxes = CamStyle(CamStyleParams(target_blur=8.0, target_prob=1.0, **kw)).stylize_with_boxes(
+        f, [(300, 150, 340, 190)])
+    diff = np.abs(out.astype(int) - sharp.astype(int)).sum(axis=2)
+    assert diff[150:190, 300:340].mean() > 5                 # the object is smeared
+    assert diff[:100].max() == 0 and diff[:, :250].max() == 0  # far from it nothing changes
+    assert boxes[0][2] - boxes[0][0] >= 40 and boxes[0][3] - boxes[0][1] >= 40
+
+
+def test_cli_dataset_with_motion_blur_keeps_boxes_valid(tmp_path):
+    from camstyle.cli import run
+    src = tmp_path / "ds"
+    (src / "images" / "train").mkdir(parents=True)
+    (src / "labels" / "train").mkdir(parents=True)
+    cv2.imwrite(str(src / "images" / "train" / "a.png"), _frame(720, 1280))
+    (src / "labels" / "train" / "a.txt").write_text("0 0.5 0.5 0.02 0.02\n")
+    out = tmp_path / "out"
+    assert run([str(src), str(out), "--source-hfov", "60", "--out-size", "640x360", "--motion-blur", "5",
+                "--motion-prob", "1", "--target-blur", "5", "--target-prob", "1"]) == 0
+    cls, cx, cy, w, h = map(float, (out / "labels" / "train" / "a.txt").read_text().split())
+    assert cls == 0 and 0 < cx < 1 and 0 < cy < 1 and 0 < w < 0.2 and 0 < h < 0.2

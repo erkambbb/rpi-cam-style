@@ -16,6 +16,7 @@ It is meant for **domain adaptation**: simulator images (for example X-Plane scr
 | Tone and color | Saturation, contrast, black level | `--saturation`, `--contrast`, `--black-level` |
 | Reference matching | Histogram match to real frames from your camera | `--reference`, `--match-strength`, `--ignore-top` |
 | Atmosphere | Haze toward the top of the frame or over the whole frame, vignetting | `--haze`, `--haze-uniform`, `--haze-color`, `--vignette` |
+| Motion | Motion blur of the whole frame (own camera moves or turns) and of each labelled object (the target moves). Boxes grow with the streak. | `--motion-blur`, `--motion-prob`, `--target-blur`, `--target-prob` |
 | Optics | Softness, lateral chromatic aberration | `--blur`, `--chroma-aberration` |
 | Sensor | Shot noise (Poisson) and read noise | `--photon-scale`, `--read-noise` |
 | Output | 8-bit quantization, JPEG compression | `--jpeg-quality` |
@@ -77,6 +78,10 @@ All of these are command-line options. The defaults match the Raspberry Pi HQ ca
 | `--vignette` | 0.18 | Corner darkening. |
 | `--blur` | 0.6 | Softness sigma in pixels. 0 = sharp. |
 | `--chroma-aberration` | 0.0008 | R/B radial offset. 0 = off. |
+| `--motion-blur` | 0 | Max motion-blur length (px) of the whole frame. Each blurred frame gets a random length 1..max and a random direction. 0 = off. |
+| `--motion-prob` | 0.5 | Share of frames with camera motion blur. |
+| `--target-blur` | 0 | Max extra motion-blur length (px) of each labelled object, in its own random direction. Needs a dataset (labels). 0 = off. |
+| `--target-prob` | 0.5 | Share of labelled objects with target motion blur. |
 | `--photon-scale` | 1500 | Shot-noise scale. Lower = noisier. 0 = off. |
 | `--read-noise` | 0.006 | Read noise sigma (0..1 range). |
 | `--reference` | none | Folder of real camera frames. Used for histogram matching and haze color. |
@@ -104,12 +109,16 @@ for X-Plane frames rendered at `--source-hfov 34`:
 python -m camstyle SRC DST --focal-mm 12 --source-hfov 34 --out-size 1280x720 \
     --reference real_camera_samples/ --ignore-top 45 --match-strength 0.5 \
     --wb 1.05,1.0,0.93 --haze 0 --haze-uniform 0.07 --saturation 1.0 --contrast 0.95 \
-    --blur 0.4 --photon-scale 1500 --read-noise 0.006 --jpeg-quality 70 --jitter 0.5
+    --blur 0.4 --photon-scale 1500 --read-noise 0.006 --jpeg-quality 70 --jitter 0.5 \
+    --motion-blur 3 --motion-prob 0.5 --target-blur 5 --target-prob 0.5
 ```
 
 Notes:
 - The simulator horizon is not at the top of the frame, so use `--haze-uniform` (whole frame) instead of `--haze`.
 - `--match-strength` uses a smooth tone curve with a limited slope. It no longer makes stripes in clear sky.
+- Motion blur values: in daylight the exposure is about 1–3 ms. With the 12 mm lens (about 2440 px per radian at
+  1280 px width) a turn of 30–60 deg/s smears the frame by 1–4 px, and a target crossing at 20–40 m/s smears
+  it by 2–6 px at 30–100 m. Each box grows by half the streak on each side, so the label still covers the smeared object.
 - `--jitter 0.5` gives each frame a slightly different exposure, color, haze, softness and JPEG quality, so a detector does not overfit one look. Same `--seed` gives the same result.
 
 ## Using the Python API
@@ -125,6 +134,10 @@ cs = CamStyle(params, ref)
 frame = cv2.imread("sim.png")
 out = cs.stylize(frame)                  # BGR uint8, 1280x720
 cs.encode(out, "cam_like.jpg")
+
+# frame with objects: boxes (x1, y1, x2, y2) in output pixels, target motion blur inside them,
+# boxes come back grown by the motion streak
+out, boxes_px = cs.stylize_with_boxes(frame, [(600, 340, 640, 362)])
 
 # labels: YOLO (cls, cx, cy, w, h), normalized to the source frame
 boxes = [(0, 0.48, 0.52, 0.02, 0.01)]

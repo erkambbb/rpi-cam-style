@@ -9,7 +9,9 @@ Pipeline (all steps optional, controlled by CamStyleParams):
                 to a folder of real camera frames.
 4. Atmosphere : distance haze (stronger toward the top of the frame, i.e. toward
                 the horizon), vignetting.
-5. Optics     : softness (Gaussian blur), lateral chromatic aberration.
+5. Motion     : linear motion blur of the whole frame (own camera moves or turns
+                during the exposure) and of labelled objects (the target moves).
+   Optics     : softness (Gaussian blur), lateral chromatic aberration.
 6. Sensor     : shot noise (Poisson) + read noise.
 7. Output     : 8-bit quantization and JPEG compression.
 
@@ -56,6 +58,11 @@ class CamStyleParams:
     # --- optics ----------------------------------------------------------
     blur_sigma: float = 0.6             # softness in output pixels (0 = off)
     chroma_aberration: float = 0.0008   # R/B radial scale offset (0 = off)
+    # --- motion during the exposure ----------------------------------------
+    motion_blur: float = 0.0            # max blur length (px) of the whole frame (camera motion); 0 = off
+    motion_prob: float = 0.5            # share of frames that get camera motion blur
+    target_blur: float = 0.0            # max extra blur length (px) of each labelled object (target motion); 0 = off
+    target_prob: float = 0.5            # share of labelled objects that get target motion blur
     # --- sensor ----------------------------------------------------------
     photon_scale: float = 1500.0        # higher = less shot noise
     read_noise: float = 0.006           # gaussian sigma, 0..1 range
@@ -216,6 +223,32 @@ def compute_reference_stats(paths: Sequence[str], ignore_top_px: int = 50, q_cou
     return quant.astype(np.float32), haze.astype(np.float32)
 
 
+def motion_kernel(length: float, angle_deg: float) -> Optional[np.ndarray]:
+    """Normalized linear motion-blur kernel: a straight streak of `length` px at `angle_deg`
+    (0 = horizontal), sampled with sub-pixel accuracy. None when length < 1 px (no visible blur)."""
+    if length < 1.0:
+        return None
+    size = (int(math.ceil(length)) | 1) + 2
+    c = (size - 1) / 2
+    a = math.radians(angle_deg)
+    t = np.linspace(-length / 2, length / 2, int(math.ceil(length * 4)) + 1)
+    x, y = c + t * math.cos(a), c + t * math.sin(a)
+    x0, y0 = np.floor(x).astype(int), np.floor(y).astype(int)
+    fx, fy = x - x0, y - y0
+    k = np.zeros((size, size), np.float64)
+    np.add.at(k, (y0, x0), (1 - fx) * (1 - fy))
+    np.add.at(k, (y0, x0 + 1), fx * (1 - fy))
+    np.add.at(k, (y0 + 1, x0), (1 - fx) * fy)
+    np.add.at(k, (y0 + 1, x0 + 1), fx * fy)
+    return (k / k.sum()).astype(np.float32)
+
+
+def streak_half(length: float, angle_deg: float) -> Tuple[float, float]:
+    """(dx, dy): how far a motion streak spreads an object on each side, in px."""
+    a = math.radians(angle_deg)
+    return abs(length / 2 * math.cos(a)), abs(length / 2 * math.sin(a))
+
+
 @dataclass
 class RefStats:
     quantiles: Optional[np.ndarray] = None   # (3, Q)
@@ -268,6 +301,14 @@ class CamStyle:
     # -- frame --------------------------------------------------------------
     def stylize(self, bgr: np.ndarray) -> np.ndarray:
         """bgr uint8 HxWx3 -> bgr uint8 (out_height x out_width x 3)."""
+        return self.stylize_with_boxes(bgr, [])[0]
+
+    def stylize_with_boxes(self, bgr: np.ndarray, boxes: Sequence[Sequence[float]]):
+        """Like stylize, for a frame with objects. `boxes` are (x1, y1, x2, y2) in OUTPUT pixels
+        (see transform_yolo_boxes). Target motion blur is applied inside them, and each returned
+        box grows by the streak of the motion blur that hit it, so it still covers the smeared object.
+        Returns (bgr uint8, boxes as a list of (x1, y1, x2, y2) in output pixels)."""
+        boxes = [tuple(float(v) for v in b) for b in boxes]
         if bgr.ndim != 3 or bgr.shape[2] != 3:
             raise ValueError("expected HxWx3 BGR image")
         p = self.p
@@ -308,8 +349,28 @@ class CamStyle:
         rgb = rgb * (1 - hz) + haze_col * hz
         rgb *= c["vign"][..., None]
 
-        # 6. optics: chromatic aberration, softness
+        # 6. motion during the exposure, then optics: chromatic aberration, softness
         rgb = np.clip(rgb, 0, 1)
+        grow = [[0.0, 0.0] for _ in boxes]
+        if p.motion_blur > 0 and self._rng.random() < p.motion_prob:
+            length = float(self._rng.uniform(1.0, max(1.0, p.motion_blur)))
+            angle = float(self._rng.uniform(0.0, 180.0))
+            k = motion_kernel(length, angle)
+            if k is not None:
+                rgb = cv2.filter2D(rgb, -1, k, borderType=cv2.BORDER_REFLECT)
+                dx, dy = streak_half(length, angle)
+                for g in grow:
+                    g[0] += dx
+                    g[1] += dy
+        if p.target_blur > 0:
+            for b, g in zip(boxes, grow):
+                if self._rng.random() < p.target_prob:
+                    length = float(self._rng.uniform(1.0, max(1.0, p.target_blur)))
+                    angle = float(self._rng.uniform(0.0, 180.0))
+                    if self._blur_box(rgb, b, length, angle):
+                        dx, dy = streak_half(length, angle)
+                        g[0] += dx
+                        g[1] += dy
         if abs(p.chroma_aberration) > 0:
             rgb = self._chroma(rgb, p.chroma_aberration)
         if blur > 0:
@@ -325,7 +386,33 @@ class CamStyle:
 
         # 8. quantize to 8 bit
         out8 = np.clip(np.round(rgb * 255), 0, 255).astype(np.uint8)
-        return cv2.cvtColor(out8, cv2.COLOR_RGB2BGR)
+        W, H = p.out_width, p.out_height
+        out_boxes = [(max(0.0, x1 - gx), max(0.0, y1 - gy), min(float(W), x2 + gx), min(float(H), y2 + gy))
+                     for (x1, y1, x2, y2), (gx, gy) in zip(boxes, grow)]
+        return cv2.cvtColor(out8, cv2.COLOR_RGB2BGR), out_boxes
+
+    def _blur_box(self, rgb: np.ndarray, box, length: float, angle: float) -> bool:
+        """Motion blur of one object, in place: the box (plus the streak) is blurred with its own
+        kernel and blended in with a soft edge. False if the box is not in the frame."""
+        k = motion_kernel(length, angle)
+        if k is None:
+            return False
+        H, W = rgb.shape[:2]
+        x1, y1, x2, y2 = box
+        dx, dy = streak_half(length, angle)
+        pad = int(math.ceil(length)) + 4
+        X1, Y1 = max(0, int(math.floor(x1)) - pad), max(0, int(math.floor(y1)) - pad)
+        X2, Y2 = min(W, int(math.ceil(x2)) + pad), min(H, int(math.ceil(y2)) + pad)
+        if X2 - X1 < 2 or Y2 - Y1 < 2:
+            return False
+        roi = rgb[Y1:Y2, X1:X2]
+        blurred = cv2.filter2D(roi, -1, k, borderType=cv2.BORDER_REFLECT)
+        m = np.zeros(roi.shape[:2], np.float32)
+        m[max(0, int(round(y1 - dy)) - Y1):max(0, int(round(y2 + dy)) - Y1),
+          max(0, int(round(x1 - dx)) - X1):max(0, int(round(x2 + dx)) - X1)] = 1.0
+        m = cv2.GaussianBlur(m, (0, 0), 1.0)[..., None]
+        rgb[Y1:Y2, X1:X2] = roi * (1 - m) + blurred * m
+        return True
 
     def _chroma(self, rgb: np.ndarray, ca: float) -> np.ndarray:
         H, W = rgb.shape[:2]
